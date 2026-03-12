@@ -3,6 +3,8 @@
 
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
+#include <flutter/standard_method_codec.h>
 
 #include <memory>
 
@@ -28,6 +30,16 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // Kiosk platform channel.
+  std::unique_ptr<flutter::MethodChannel<>> kiosk_channel_;
+
+  // Low-level keyboard hook for kiosk mode.
+  static HHOOK keyboard_hook_;
+  static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam,
+                                                LPARAM lParam);
+  void EnableKiosk();
+  void DisableKiosk();
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
