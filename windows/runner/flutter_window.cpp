@@ -8,6 +8,8 @@
 
 // Static member initialization
 HHOOK FlutterWindow::keyboard_hook_ = NULL;
+UINT_PTR FlutterWindow::focus_timer_id_ = 0;
+HWND FlutterWindow::kiosk_hwnd_ = NULL;
 
 LRESULT CALLBACK FlutterWindow::LowLevelKeyboardProc(int nCode, WPARAM wParam,
                                                       LPARAM lParam) {
@@ -22,6 +24,10 @@ LRESULT CALLBACK FlutterWindow::LowLevelKeyboardProc(int nCode, WPARAM wParam,
     if (kbd->vkCode == VK_F4 && (kbd->flags & LLKHF_ALTDOWN)) {
       return 1;
     }
+    // Block Alt+Esc
+    if (kbd->vkCode == VK_ESCAPE && (kbd->flags & LLKHF_ALTDOWN)) {
+      return 1;
+    }
     // Block Left/Right Windows key
     if (kbd->vkCode == VK_LWIN || kbd->vkCode == VK_RWIN) {
       return 1;
@@ -30,38 +36,105 @@ LRESULT CALLBACK FlutterWindow::LowLevelKeyboardProc(int nCode, WPARAM wParam,
     if (kbd->vkCode == VK_ESCAPE && (GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
       return 1;
     }
+    // Block Ctrl+Shift+Esc (Task Manager on Win10+)
+    if (kbd->vkCode == VK_ESCAPE &&
+        (GetAsyncKeyState(VK_CONTROL) & 0x8000) &&
+        (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+      return 1;
+    }
+    // Block Alt+Space (system menu)
+    if (kbd->vkCode == VK_SPACE && (kbd->flags & LLKHF_ALTDOWN)) {
+      return 1;
+    }
+    // Block Print Screen
+    if (kbd->vkCode == VK_SNAPSHOT) {
+      return 1;
+    }
   }
   return CallNextHookEx(keyboard_hook_, nCode, wParam, lParam);
 }
 
+// Focus guard: if another window gets focus, reclaim it
+void CALLBACK FlutterWindow::FocusGuardTimerProc(HWND hwnd, UINT msg,
+                                                  UINT_PTR idEvent,
+                                                  DWORD dwTime) {
+  if (kiosk_hwnd_ == NULL) return;
+
+  HWND foreground = GetForegroundWindow();
+  if (foreground != kiosk_hwnd_) {
+    SetForegroundWindow(kiosk_hwnd_);
+    SetFocus(kiosk_hwnd_);
+    SetWindowPos(kiosk_hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE);
+  }
+}
+
 void FlutterWindow::EnableKiosk() {
   HWND hwnd = GetHandle();
+  kiosk_hwnd_ = hwnd;
 
-  // Borderless fullscreen
+  // Save current window state for restore
+  saved_style_ = GetWindowLongPtr(hwnd, GWL_STYLE);
+  GetWindowRect(hwnd, &saved_rect_);
+
+  // Borderless fullscreen — works on Win10 and Win11
   SetWindowLongPtr(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+
+  // Use primary monitor dimensions
   int cx = GetSystemMetrics(SM_CXSCREEN);
   int cy = GetSystemMetrics(SM_CYSCREEN);
-  SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, cx, cy, SWP_FRAMECHANGED);
+  SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, cx, cy,
+               SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 
   // Install low-level keyboard hook
   if (keyboard_hook_ == NULL) {
     keyboard_hook_ = SetWindowsHookEx(WH_KEYBOARD_LL,
                                        LowLevelKeyboardProc,
-                                       NULL, 0);
+                                       GetModuleHandle(NULL), 0);
   }
+
+  // Start focus guard timer (every 100ms)
+  if (focus_timer_id_ == 0) {
+    focus_timer_id_ = SetTimer(hwnd, 1, 100, FocusGuardTimerProc);
+  }
+
+  // Disable window close button via system menu
+  HMENU hMenu = GetSystemMenu(hwnd, FALSE);
+  if (hMenu != NULL) {
+    EnableMenuItem(hMenu, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+  }
+
+  kiosk_active_ = true;
 }
 
 void FlutterWindow::DisableKiosk() {
+  HWND hwnd = GetHandle();
+
+  // Stop focus guard
+  if (focus_timer_id_ != 0) {
+    KillTimer(hwnd, focus_timer_id_);
+    focus_timer_id_ = 0;
+  }
+
   // Remove keyboard hook
   if (keyboard_hook_ != NULL) {
     UnhookWindowsHookEx(keyboard_hook_);
     keyboard_hook_ = NULL;
   }
 
-  // Restore normal window
-  HWND hwnd = GetHandle();
-  SetWindowLongPtr(hwnd, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
-  SetWindowPos(hwnd, HWND_NOTOPMOST, 100, 100, 800, 600, SWP_FRAMECHANGED);
+  // Restore window style and position
+  SetWindowLongPtr(hwnd, GWL_STYLE, saved_style_);
+  SetWindowPos(hwnd, HWND_NOTOPMOST,
+               saved_rect_.left, saved_rect_.top,
+               saved_rect_.right - saved_rect_.left,
+               saved_rect_.bottom - saved_rect_.top,
+               SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+
+  // Re-enable system menu close
+  GetSystemMenu(hwnd, TRUE);
+
+  kiosk_hwnd_ = NULL;
+  kiosk_active_ = false;
 }
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -73,6 +146,11 @@ FlutterWindow::~FlutterWindow() {
     UnhookWindowsHookEx(keyboard_hook_);
     keyboard_hook_ = NULL;
   }
+  if (focus_timer_id_ != 0) {
+    KillTimer(GetHandle(), focus_timer_id_);
+    focus_timer_id_ = 0;
+  }
+  kiosk_hwnd_ = NULL;
 }
 
 bool FlutterWindow::OnCreate() {
@@ -150,6 +228,29 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   switch (message) {
     case WM_FONTCHANGE:
       flutter_controller_->engine()->ReloadSystemFonts();
+      break;
+    // Block WM_CLOSE when in kiosk mode (Alt+F4 fallback)
+    case WM_CLOSE:
+      if (kiosk_active_) {
+        return 0;
+      }
+      break;
+    // Block system commands (Alt+Space menu, etc.)
+    case WM_SYSCOMMAND:
+      if (kiosk_active_) {
+        WPARAM cmd = wparam & 0xFFF0;
+        if (cmd == SC_CLOSE || cmd == SC_MINIMIZE ||
+            cmd == SC_MOVE || cmd == SC_SIZE || cmd == SC_KEYMENU) {
+          return 0;
+        }
+      }
+      break;
+    // Reclaim focus when activated by another app
+    case WM_ACTIVATEAPP:
+      if (kiosk_active_ && wparam == FALSE) {
+        SetForegroundWindow(hwnd);
+        return 0;
+      }
       break;
   }
 

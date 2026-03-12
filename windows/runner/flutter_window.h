@@ -34,10 +34,22 @@ class FlutterWindow : public Win32Window {
   // Kiosk platform channel.
   std::unique_ptr<flutter::MethodChannel<>> kiosk_channel_;
 
+  // Kiosk state.
+  bool kiosk_active_ = false;
+  LONG_PTR saved_style_ = 0;
+  RECT saved_rect_ = {};
+
   // Low-level keyboard hook for kiosk mode.
   static HHOOK keyboard_hook_;
   static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam,
                                                 LPARAM lParam);
+
+  // Focus guard timer
+  static UINT_PTR focus_timer_id_;
+  static HWND kiosk_hwnd_;
+  static void CALLBACK FocusGuardTimerProc(HWND hwnd, UINT msg,
+                                            UINT_PTR idEvent, DWORD dwTime);
+
   void EnableKiosk();
   void DisableKiosk();
 };
