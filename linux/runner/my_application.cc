@@ -3,6 +3,8 @@
 #include <flutter_linux/flutter_linux.h>
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
+#include <X11/Xlib.h>
+#include <X11/keysym.h>
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
@@ -13,6 +15,180 @@ struct _MyApplication {
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+// Kiosk state — default TRUE so delete-event is blocked from the start
+static gboolean kiosk_enabled = TRUE;
+static GtkWindow* kiosk_window = NULL;
+static guint focus_timer_id = 0;
+
+// Block window close (Alt+F4 sends delete-event via WM)
+static gboolean on_delete_event(GtkWidget* widget, GdkEvent* event,
+                                 gpointer data) {
+  if (!kiosk_enabled) {
+    return FALSE;
+  }
+  g_message("Kiosk: blocked close attempt");
+  return TRUE;
+}
+
+// Focus guard timer — runs every 100ms to ensure our window stays focused
+static gboolean focus_guard_tick(gpointer data) {
+  if (!kiosk_enabled || kiosk_window == NULL) {
+    return G_SOURCE_REMOVE;
+  }
+
+  GtkWidget* widget = GTK_WIDGET(kiosk_window);
+  if (!gtk_widget_get_visible(widget)) {
+    return G_SOURCE_CONTINUE;
+  }
+
+#ifdef GDK_WINDOWING_X11
+  GdkWindow* gdk_win = gtk_widget_get_window(widget);
+  if (gdk_win != NULL) {
+    Display* display = gdk_x11_get_default_xdisplay();
+    Window xwindow = gdk_x11_window_get_xid(gdk_win);
+
+    // Check if our window has focus
+    Window focused_window;
+    int revert_to;
+    XGetInputFocus(display, &focused_window, &revert_to);
+
+    if (focused_window != xwindow) {
+      // Reclaim focus and raise window
+      gtk_window_present(kiosk_window);
+      XSetInputFocus(display, xwindow, RevertToParent, CurrentTime);
+      XRaiseWindow(display, xwindow);
+      XFlush(display);
+      g_message("Kiosk: reclaimed focus");
+    }
+  }
+#endif
+
+  return G_SOURCE_CONTINUE;
+}
+
+// Idle callback to reclaim focus
+static gboolean reclaim_focus_idle(gpointer data) {
+  if (!kiosk_enabled || kiosk_window == NULL) {
+    return G_SOURCE_REMOVE;
+  }
+#ifdef GDK_WINDOWING_X11
+  GdkWindow* gdk_win = gtk_widget_get_window(GTK_WIDGET(kiosk_window));
+  if (gdk_win != NULL) {
+    Display* display = gdk_x11_get_default_xdisplay();
+    Window xwindow = gdk_x11_window_get_xid(gdk_win);
+    gtk_window_present(kiosk_window);
+    XSetInputFocus(display, xwindow, RevertToParent, CurrentTime);
+    XRaiseWindow(display, xwindow);
+    XFlush(display);
+  }
+#endif
+  return G_SOURCE_REMOVE;
+}
+
+// Focus-out event handler — immediately try to reclaim focus
+static gboolean on_focus_out(GtkWidget* widget, GdkEventFocus* event,
+                              gpointer data) {
+  if (!kiosk_enabled) {
+    return FALSE;
+  }
+  g_idle_add(reclaim_focus_idle, NULL);
+  return FALSE;
+}
+
+// GDK key filter — block hotkeys that reach us
+static GdkFilterReturn kiosk_key_filter(GdkXEvent* xevent,
+                                         GdkEvent* event,
+                                         gpointer data) {
+#ifdef GDK_WINDOWING_X11
+  XEvent* xe = (XEvent*)xevent;
+  if (xe->type == KeyPress || xe->type == KeyRelease) {
+    XKeyEvent* key_event = (XKeyEvent*)xe;
+    KeySym keysym = XLookupKeysym(key_event, 0);
+
+    // Block Alt+Tab
+    if (keysym == XK_Tab && (key_event->state & Mod1Mask)) {
+      return GDK_FILTER_REMOVE;
+    }
+    // Block Alt+F4
+    if (keysym == XK_F4 && (key_event->state & Mod1Mask)) {
+      return GDK_FILTER_REMOVE;
+    }
+    // Block Super/Win key
+    if (keysym == XK_Super_L || keysym == XK_Super_R) {
+      return GDK_FILTER_REMOVE;
+    }
+  }
+#endif
+  return GDK_FILTER_CONTINUE;
+}
+
+// Platform channel method call handler
+static void method_call_handler(FlMethodChannel* channel,
+                                 FlMethodCall* method_call,
+                                 gpointer user_data) {
+  const gchar* method = fl_method_call_get_name(method_call);
+
+  if (strcmp(method, "enableKiosk") == 0) {
+    if (kiosk_window != NULL) {
+      gtk_window_fullscreen(kiosk_window);
+      gtk_window_set_keep_above(kiosk_window, TRUE);
+
+      GdkWindow* gdk_win =
+          gtk_widget_get_window(GTK_WIDGET(kiosk_window));
+      if (gdk_win != NULL) {
+        gdk_window_add_filter(gdk_win, kiosk_key_filter, NULL);
+
+#ifdef GDK_WINDOWING_X11
+        Display* display = gdk_x11_get_default_xdisplay();
+        Window xwindow = gdk_x11_window_get_xid(gdk_win);
+        XGrabKeyboard(display, xwindow, True,
+                       GrabModeAsync, GrabModeAsync, CurrentTime);
+#endif
+      }
+
+      // Start focus guard timer (every 100ms)
+      if (focus_timer_id == 0) {
+        focus_timer_id = g_timeout_add(100, focus_guard_tick, NULL);
+      }
+
+      kiosk_enabled = TRUE;
+    }
+    g_autoptr(FlMethodResponse) response =
+        FL_METHOD_RESPONSE(fl_method_success_response_new(
+            fl_value_new_bool(TRUE)));
+    fl_method_call_respond(method_call, response, NULL);
+  } else if (strcmp(method, "disableKiosk") == 0) {
+    if (kiosk_window != NULL && kiosk_enabled) {
+      // Stop focus guard
+      if (focus_timer_id != 0) {
+        g_source_remove(focus_timer_id);
+        focus_timer_id = 0;
+      }
+
+      GdkWindow* gdk_win =
+          gtk_widget_get_window(GTK_WIDGET(kiosk_window));
+      if (gdk_win != NULL) {
+#ifdef GDK_WINDOWING_X11
+        Display* display = gdk_x11_get_default_xdisplay();
+        XUngrabKeyboard(display, CurrentTime);
+#endif
+        gdk_window_remove_filter(gdk_win, kiosk_key_filter, NULL);
+      }
+      gtk_window_set_keep_above(kiosk_window, FALSE);
+      gtk_window_unfullscreen(kiosk_window);
+      kiosk_enabled = FALSE;
+    }
+    g_autoptr(FlMethodResponse) response =
+        FL_METHOD_RESPONSE(fl_method_success_response_new(
+            fl_value_new_bool(TRUE)));
+    fl_method_call_respond(method_call, response, NULL);
+  } else {
+    g_autoptr(FlMethodResponse) response =
+        FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+    fl_method_call_respond(method_call, response, NULL);
+  }
+}
 
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
@@ -25,13 +201,15 @@ static void my_application_activate(GApplication* application) {
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 
-  // Use a header bar when running in GNOME as this is the common style used
-  // by applications and is the setup most users will be using (e.g. Ubuntu
-  // desktop).
-  // If running on X and not using GNOME then just use a traditional title bar
-  // in case the window manager does more exotic layout, e.g. tiling.
-  // If running on Wayland assume the header bar will work (may need changing
-  // if future cases occur).
+  // Store window reference for kiosk mode
+  kiosk_window = window;
+
+  // Block window close via delete-event (Alt+F4 from WM)
+  g_signal_connect(window, "delete-event", G_CALLBACK(on_delete_event), NULL);
+
+  // Focus guard: reclaim focus immediately when lost
+  g_signal_connect(window, "focus-out-event", G_CALLBACK(on_focus_out), NULL);
+
   gboolean use_header_bar = TRUE;
 #ifdef GDK_WINDOWING_X11
   GdkScreen* screen = gtk_window_get_screen(window);
@@ -60,15 +238,21 @@ static void my_application_activate(GApplication* application) {
 
   FlView* view = fl_view_new(project);
   GdkRGBA background_color;
-  // Background defaults to black, override it here if necessary, e.g. #00000000
-  // for transparent.
   gdk_rgba_parse(&background_color, "#000000");
   fl_view_set_background_color(view, &background_color);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
 
-  // Show the window when Flutter renders.
-  // Requires the view to be realized so we can start rendering.
+  // Register kiosk platform channel
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  FlMethodChannel* kiosk_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(
+          fl_view_get_engine(FL_VIEW(view))),
+      "com.sismed.kiosk",
+      FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(
+      kiosk_channel, method_call_handler, NULL, NULL);
+
   g_signal_connect_swapped(view, "first-frame", G_CALLBACK(first_frame_cb),
                            self);
   gtk_widget_realize(GTK_WIDGET(view));
@@ -83,7 +267,6 @@ static gboolean my_application_local_command_line(GApplication* application,
                                                   gchar*** arguments,
                                                   int* exit_status) {
   MyApplication* self = MY_APPLICATION(application);
-  // Strip out the first argument as it is the binary name.
   self->dart_entrypoint_arguments = g_strdupv(*arguments + 1);
 
   g_autoptr(GError) error = nullptr;
@@ -101,19 +284,15 @@ static gboolean my_application_local_command_line(GApplication* application,
 
 // Implements GApplication::startup.
 static void my_application_startup(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application startup.
-
   G_APPLICATION_CLASS(my_application_parent_class)->startup(application);
 }
 
 // Implements GApplication::shutdown.
 static void my_application_shutdown(GApplication* application) {
-  // MyApplication* self = MY_APPLICATION(object);
-
-  // Perform any actions required at application shutdown.
-
+  if (focus_timer_id != 0) {
+    g_source_remove(focus_timer_id);
+    focus_timer_id = 0;
+  }
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
 
@@ -136,10 +315,6 @@ static void my_application_class_init(MyApplicationClass* klass) {
 static void my_application_init(MyApplication* self) {}
 
 MyApplication* my_application_new() {
-  // Set the program name to the application ID, which helps various systems
-  // like GTK and desktop environments map this running application to its
-  // corresponding .desktop file. This ensures better integration by allowing
-  // the application to be recognized beyond its binary name.
   g_set_prgname(APPLICATION_ID);
 
   return MY_APPLICATION(g_object_new(my_application_get_type(),
