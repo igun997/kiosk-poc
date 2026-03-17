@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'screen_detect_log.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -198,6 +199,9 @@ class _KioskScreenState extends State<KioskScreen> {
                         );
                       },
                     ),
+            ),
+            const Expanded(
+              child: ScreenDetectLog(),
             ),
           ],
         ),
