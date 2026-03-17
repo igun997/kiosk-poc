@@ -5,8 +5,12 @@
 #include <flutter/flutter_view_controller.h>
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
+#include <flutter/event_channel.h>
+#include <flutter/event_stream_handler_functions.h>
+#include "screen_detect.h"
 
 #include <memory>
+#include <vector>
 
 #include "win32_window.h"
 
@@ -52,6 +56,20 @@ class FlutterWindow : public Win32Window {
 
   void EnableKiosk();
   void DisableKiosk();
+
+  // Screen detection
+  std::unique_ptr<flutter::MethodChannel<>> detect_control_channel_;
+  std::unique_ptr<flutter::EventChannel<>> detect_event_channel_;
+  std::unique_ptr<flutter::EventSink<>> detect_event_sink_;
+  static UINT_PTR detect_timer_id_;
+  static FlutterWindow* instance_;
+  bool detection_active_ = false;
+  std::vector<DetectionResult> previous_detections_;
+
+  void StartDetection();
+  void StopDetection();
+  static void CALLBACK DetectTimerProc(HWND hwnd, UINT msg,
+                                        UINT_PTR idEvent, DWORD dwTime);
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

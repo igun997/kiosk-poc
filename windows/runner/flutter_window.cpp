@@ -1,15 +1,19 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <vector>
 
 #include <flutter/encodable_value.h>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "screen_detect.h"
 
 // Static member initialization
 HHOOK FlutterWindow::keyboard_hook_ = NULL;
 UINT_PTR FlutterWindow::focus_timer_id_ = 0;
 HWND FlutterWindow::kiosk_hwnd_ = NULL;
+UINT_PTR FlutterWindow::detect_timer_id_ = 0;
+FlutterWindow* FlutterWindow::instance_ = nullptr;
 
 LRESULT CALLBACK FlutterWindow::LowLevelKeyboardProc(int nCode, WPARAM wParam,
                                                       LPARAM lParam) {
@@ -137,6 +141,77 @@ void FlutterWindow::DisableKiosk() {
   kiosk_active_ = false;
 }
 
+void CALLBACK FlutterWindow::DetectTimerProc(HWND hwnd, UINT msg,
+                                              UINT_PTR idEvent, DWORD dwTime) {
+  if (!instance_ || !instance_->detection_active_ ||
+      !instance_->detect_event_sink_) {
+    return;
+  }
+
+  auto current = RunAllDetectionsWindows();
+
+  // Find new detections
+  std::vector<DetectionResult> events;
+  for (const auto& det : current) {
+    bool found = false;
+    for (const auto& prev : instance_->previous_detections_) {
+      if (prev.type == det.type && prev.process == det.process) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) events.push_back(det);
+  }
+
+  // Find cleared detections
+  for (const auto& prev : instance_->previous_detections_) {
+    bool found = false;
+    for (const auto& det : current) {
+      if (det.type == prev.type && det.process == prev.process) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      DetectionResult cleared;
+      cleared.type = "cleared";
+      cleared.app = prev.app;
+      cleared.process = prev.process;
+      events.push_back(cleared);
+    }
+  }
+
+  instance_->previous_detections_ = current;
+
+  if (!events.empty()) {
+    flutter::EncodableList list;
+    for (const auto& ev : events) {
+      list.push_back(DetectionResultToEncodable(ev));
+    }
+    instance_->detect_event_sink_->Success(flutter::EncodableValue(list));
+  }
+}
+
+void FlutterWindow::StartDetection() {
+  if (detection_active_) return;
+  detection_active_ = true;
+  previous_detections_.clear();
+  instance_ = this;
+  if (detect_timer_id_ == 0) {
+    detect_timer_id_ = SetTimer(GetHandle(), 2, 2000, DetectTimerProc);
+  }
+}
+
+void FlutterWindow::StopDetection() {
+  if (!detection_active_) return;
+  detection_active_ = false;
+  if (detect_timer_id_ != 0) {
+    KillTimer(GetHandle(), detect_timer_id_);
+    detect_timer_id_ = 0;
+  }
+  previous_detections_.clear();
+}
+
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
@@ -151,6 +226,8 @@ FlutterWindow::~FlutterWindow() {
     focus_timer_id_ = 0;
   }
   kiosk_hwnd_ = NULL;
+  StopDetection();
+  instance_ = nullptr;
 }
 
 bool FlutterWindow::OnCreate() {
@@ -190,6 +267,47 @@ bool FlutterWindow::OnCreate() {
           result->NotImplemented();
         }
       });
+
+  // Register screen detection control channel
+  detect_control_channel_ = std::make_unique<flutter::MethodChannel<>>(
+      flutter_controller_->engine()->messenger(),
+      "com.sismed.screendetect/control",
+      &flutter::StandardMethodCodec::GetInstance());
+
+  detect_control_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<>& call,
+             std::unique_ptr<flutter::MethodResult<>> result) {
+        if (call.method_name() == "startDetection") {
+          StartDetection();
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "stopDetection") {
+          StopDetection();
+          result->Success(flutter::EncodableValue(true));
+        } else {
+          result->NotImplemented();
+        }
+      });
+
+  // Register screen detection event channel
+  detect_event_channel_ = std::make_unique<flutter::EventChannel<>>(
+      flutter_controller_->engine()->messenger(),
+      "com.sismed.screendetect/events",
+      &flutter::StandardMethodCodec::GetInstance());
+
+  auto event_handler =
+      std::make_unique<flutter::StreamHandlerFunctions<>>(
+          [this](const flutter::EncodableValue* arguments,
+                 std::unique_ptr<flutter::EventSink<>>&& events)
+              -> std::unique_ptr<flutter::StreamHandlerError<>> {
+            detect_event_sink_ = std::move(events);
+            return nullptr;
+          },
+          [this](const flutter::EncodableValue* arguments)
+              -> std::unique_ptr<flutter::StreamHandlerError<>> {
+            detect_event_sink_.reset();
+            return nullptr;
+          });
+  detect_event_channel_->SetStreamHandler(std::move(event_handler));
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
