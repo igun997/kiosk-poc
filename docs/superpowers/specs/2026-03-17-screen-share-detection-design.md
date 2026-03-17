@@ -37,8 +37,8 @@ Combines two detection strategies:
 │ Detection     │ │ Detection          │
 ├───────────────┤ ├────────────────────┤
 │ • Process scan│ │ • /proc scan       │
-│ • DXGI/GCA   │ │ • PipeWire check   │
-│   check      │ │ • XComposite check │
+│ • Window scan│ │ • PipeWire check   │
+│ • Title scan │ │ • Title scan       │
 │ • Timer-based│ │ • Timer-based      │
 │   polling    │ │   polling          │
 └───────────────┘ └────────────────────┘
@@ -46,9 +46,10 @@ Combines two detection strategies:
 
 ### Channel Design
 
-- **EventChannel** `com.sismed.screendetect` — native pushes detection events to Dart as a stream
-- **MethodChannel** `com.sismed.screendetect` — Dart calls `startDetection`/`stopDetection`
+- **EventChannel** `com.sismed.screendetect/events` — native pushes detection events to Dart as a stream
+- **MethodChannel** `com.sismed.screendetect/control` — Dart calls `startDetection`/`stopDetection`
 - Separate from existing `com.sismed.kiosk` channel — detection is independent of kiosk mode
+- Cleanup: `stopDetection` called in widget `dispose()`, native timer and EventChannel stream cleaned up on stop
 
 ## Detection Logic
 
@@ -59,7 +60,7 @@ Known app list (extensible):
 | Category | Windows Processes | Linux Processes |
 |----------|------------------|-----------------|
 | Conferencing | `zoom.exe`, `teams.exe`, `webex.exe` | `zoom`, `teams`, `webex` |
-| Screen Recording | `obs64.exe`, `obs32.exe`, `ShareX.exe`, `Bandicam.exe` | `obs`, `simplescreenrecorder`, `kazam`, `ffmpeg` |
+| Screen Recording | `obs64.exe`, `obs32.exe`, `ShareX.exe`, `Bandicam.exe` | `obs`, `simplescreenrecorder`, `kazam` |
 | Remote Desktop | `anydesk.exe`, `teamviewer.exe` | `anydesk`, `teamviewer` |
 | Discord | `discord.exe` | `discord`, `Discord` |
 
@@ -83,12 +84,13 @@ Detection strategies:
 ### OS API-Level Checks
 
 **Windows:**
-- Query DXGI Output Duplication for active duplication sessions
-- Enumerate windows with known capture class names
+- Enumerate windows with known screen capture class names (e.g., OBS preview windows, capture overlays)
+- Window title scanning via `EnumWindows` for capture-related keywords
+- Note: No reliable Win32 API exists to detect if another process is using screen capture APIs passively. Process scanning + window title heuristics are the primary detection on Windows.
 
 **Linux:**
 - Query `org.freedesktop.portal.ScreenCast` D-Bus interface for active PipeWire screen cast sessions
-- Check `XCompositeQueryExtension` + redirected windows
+- Note: XComposite redirected windows are not useful for detection (compositor redirects all windows by default). PipeWire D-Bus is the primary API-level detection on Linux.
 
 ### Deduplication
 
@@ -129,7 +131,8 @@ Native side keeps previous scan state and only pushes events when detections cha
   "process": "chrome",
   "confidence": "likely",
   "hint": "Window title: 'You are sharing your screen'",
-  "timestamp": "13:45:02"
+  "timestamp": "13:45:02",
+  "status": "running"
 }
 ```
 
@@ -165,8 +168,8 @@ Extends existing `KioskScreen` with a second log section:
 
 **Color coding:**
 - **Red** — confirmed screen capture app detected
-- **Yellow** — browser with potential screen sharing
-- **Green** — "likely" browser sharing (window title match)
+- **Orange** — "likely" browser sharing (window title match confirms sharing)
+- **Yellow** — browser with potential screen sharing (process running, unconfirmed)
 - **Grey** — detection cleared (app closed / capture stopped)
 
 **Behavior:**
@@ -194,8 +197,7 @@ Dart (stream listener)
 ## Graceful Degradation
 
 - If PipeWire D-Bus interface not available → skip, rely on process scan
-- If X11 Composite extension not available → skip
-- If DXGI check fails → skip, rely on process scan
+- If window title scan returns no results → not an error, just no matches
 - Detection always works at minimum via process scanning
 
 ## File Changes
@@ -206,7 +208,7 @@ Dart (stream listener)
 | `lib/main.dart` | **Modified** — add EventChannel listener, integrate ScreenDetectLog |
 | `windows/runner/screen_detect.cpp` | **New** — Windows detection logic |
 | `windows/runner/screen_detect.h` | **New** — Windows detection header |
-| `linux/runner/screen_detect.c` | **New** — Linux detection logic |
+| `linux/runner/screen_detect.cc` | **New** — Linux detection logic |
 | `linux/runner/screen_detect.h` | **New** — Linux detection header |
 | `windows/runner/flutter_window.cpp` | **Modified** — register channels, wire up detection |
 | `linux/runner/my_application.cc` | **Modified** — register channels, wire up detection |
