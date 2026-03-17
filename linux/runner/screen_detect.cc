@@ -47,6 +47,23 @@ static const std::vector<std::string> SHARING_KEYWORDS = {
     "sharing screen",
     "You are presenting",
     "Presenting your screen",
+    "is sharing a tab",
+    "is sharing a window",
+    "is sharing your entire screen",
+};
+
+// Map X11 WM_CLASS instance names to browser display names
+static const std::map<std::string, std::string> WM_CLASS_TO_BROWSER = {
+    {"google-chrome", "Chrome"},
+    {"Google-chrome", "Chrome"},
+    {"chromium", "Chromium"},
+    {"Chromium", "Chromium"},
+    {"chromium-browser", "Chromium"},
+    {"firefox", "Firefox"},
+    {"Firefox", "Firefox"},
+    {"Navigator", "Firefox"},
+    {"microsoft-edge", "Edge"},
+    {"Microsoft-edge", "Edge"},
 };
 
 // Read /proc/<pid>/comm to get the process name
@@ -119,6 +136,37 @@ static std::string get_x11_window_name(Display* display, Window window) {
   return "";
 }
 
+// Get WM_CLASS for a window — returns the instance name (first string)
+// and class name (second string) which identify the application
+static std::pair<std::string, std::string> get_x11_wm_class(
+    Display* display, Window window) {
+  XClassHint class_hint;
+  if (XGetClassHint(display, window, &class_hint)) {
+    std::string instance = class_hint.res_name ? class_hint.res_name : "";
+    std::string cls = class_hint.res_class ? class_hint.res_class : "";
+    if (class_hint.res_name) XFree(class_hint.res_name);
+    if (class_hint.res_class) XFree(class_hint.res_class);
+    return {instance, cls};
+  }
+  return {"", ""};
+}
+
+// Identify which browser owns a window using WM_CLASS
+static std::string identify_browser_from_wm_class(
+    Display* display, Window window) {
+  auto [instance, cls] = get_x11_wm_class(display, window);
+
+  // Check instance name first (more specific)
+  auto it = WM_CLASS_TO_BROWSER.find(instance);
+  if (it != WM_CLASS_TO_BROWSER.end()) return it->second;
+
+  // Check class name
+  it = WM_CLASS_TO_BROWSER.find(cls);
+  if (it != WM_CLASS_TO_BROWSER.end()) return it->second;
+
+  return "";
+}
+
 static void get_all_windows(Display* display, Window root,
                              std::vector<Window>& windows) {
   Window parent, *children = nullptr;
@@ -144,18 +192,29 @@ std::vector<DetectionResult> scan_window_titles_linux() {
   std::vector<Window> windows;
   get_all_windows(display, root, windows);
 
+  // Track which browsers we've already matched to avoid duplicates
+  std::set<std::string> matched_browsers;
+
   for (Window w : windows) {
     std::string title = get_x11_window_name(display, w);
     if (title.empty()) continue;
 
     for (const auto& keyword : SHARING_KEYWORDS) {
       if (title.find(keyword) != std::string::npos) {
+        // Use WM_CLASS to identify exactly which browser is sharing
+        std::string browser = identify_browser_from_wm_class(display, w);
+        if (browser.empty()) browser = "Browser (unknown)";
+
+        // Only report each browser once
+        if (matched_browsers.find(browser) != matched_browsers.end()) break;
+        matched_browsers.insert(browser);
+
         DetectionResult r;
         r.type = "browser";
-        r.app = "Browser";
+        r.app = browser;
         r.confidence = "likely";
-        r.hint = "Window title: '" + title + "'";
-        r.status = "running";
+        r.hint = "Window: '" + title + "'";
+        r.status = "sharing";
         results.push_back(r);
         break;
       }
@@ -209,19 +268,23 @@ std::vector<DetectionResult> run_all_detections_linux() {
 
   auto title_results = scan_window_titles_linux();
 
-  // NOTE: This upgrades the first "potential" browser found, which may not be
-  // the one owning the matching window title. Acceptable for POC scope.
+  // Merge title results with process results by matching browser name.
+  // If Chrome is detected as "potential" from process scan and "likely" from
+  // title scan, upgrade the process entry to "likely" with the sharing hint.
   for (auto& title_det : title_results) {
     bool merged = false;
     for (auto& existing : results) {
-      if (existing.type == "browser" && existing.confidence == "potential") {
+      if (existing.type == "browser" && existing.app == title_det.app) {
+        // Exact browser match — upgrade confidence
         existing.confidence = "likely";
         existing.hint = title_det.hint;
+        existing.status = "sharing";
         merged = true;
         break;
       }
     }
     if (!merged) {
+      // Title detected a browser we didn't find in process scan
       results.push_back(title_det);
     }
   }

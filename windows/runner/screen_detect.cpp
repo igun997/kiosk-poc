@@ -32,6 +32,9 @@ static const std::vector<std::string> SHARING_KEYWORDS = {
     "sharing screen",
     "You are presenting",
     "Presenting your screen",
+    "is sharing a tab",
+    "is sharing a window",
+    "is sharing your entire screen",
 };
 
 static std::string WideToNarrow(const std::wstring& wide) {
@@ -93,6 +96,30 @@ struct EnumContext {
   std::vector<DetectionResult>* results;
 };
 
+// Identify browser by getting the process name from window's PID
+static std::string IdentifyBrowserFromWindow(HWND hwnd) {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == 0) return "";
+
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!proc) return "";
+
+  wchar_t exe_path[MAX_PATH];
+  DWORD size = MAX_PATH;
+  std::string result;
+  if (QueryFullProcessImageNameW(proc, 0, exe_path, &size)) {
+    std::string exe = WideToNarrow(exe_path);
+    // Extract filename from full path
+    auto pos = exe.find_last_of("\\/");
+    std::string filename = (pos != std::string::npos) ? exe.substr(pos + 1) : exe;
+    auto it = BROWSER_APPS.find(filename);
+    if (it != BROWSER_APPS.end()) result = it->second;
+  }
+  CloseHandle(proc);
+  return result;
+}
+
 static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
   auto* ctx = reinterpret_cast<EnumContext*>(lParam);
 
@@ -106,12 +133,16 @@ static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam) {
 
   for (const auto& keyword : SHARING_KEYWORDS) {
     if (narrow_title.find(keyword) != std::string::npos) {
+      // Identify which browser owns this window
+      std::string browser = IdentifyBrowserFromWindow(hwnd);
+      if (browser.empty()) browser = "Browser (unknown)";
+
       DetectionResult r;
       r.type = "browser";
-      r.app = "Browser";
+      r.app = browser;
       r.confidence = "likely";
-      r.hint = "Window title: '" + narrow_title + "'";
-      r.status = "running";
+      r.hint = "Window: '" + narrow_title + "'";
+      r.status = "sharing";
       ctx->results->push_back(r);
       break;
     }
@@ -134,14 +165,15 @@ std::vector<DetectionResult> RunAllDetectionsWindows() {
 
   auto title_results = ScanWindowTitlesWindows();
 
-  // NOTE: This upgrades the first "potential" browser found, which may not be
-  // the one owning the matching window title. Acceptable for POC scope.
+  // Merge by matching browser name — if Chrome process is "potential" and
+  // Chrome window title confirms sharing, upgrade to "likely"
   for (auto& title_det : title_results) {
     bool merged = false;
     for (auto& existing : results) {
-      if (existing.type == "browser" && existing.confidence == "potential") {
+      if (existing.type == "browser" && existing.app == title_det.app) {
         existing.confidence = "likely";
         existing.hint = title_det.hint;
+        existing.status = "sharing";
         merged = true;
         break;
       }

@@ -50,9 +50,11 @@ class DetectionEntry {
   String get displayText {
     if (type == 'cleared') return '$app stopped';
     if (type == 'browser') {
-      final suffix = confidence == 'likely' ? '(sharing)' : '(potential)';
-      final extra = hint.isNotEmpty ? ' — $hint' : '';
-      return '$app $suffix$extra';
+      if (status == 'sharing' || confidence == 'likely') {
+        final extra = hint.isNotEmpty ? ' — $hint' : '';
+        return '$app SHARING SCREEN$extra';
+      }
+      return '$app running (not sharing)';
     }
     if (type == 'capture_api') return '$app active';
     return '$app running';
