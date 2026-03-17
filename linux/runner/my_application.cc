@@ -8,6 +8,8 @@
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
+#include "screen_detect.h"
+#include <vector>
 
 struct _MyApplication {
   GtkApplication parent_instance;
@@ -20,6 +22,12 @@ G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 static gboolean kiosk_enabled = TRUE;
 static GtkWindow* kiosk_window = NULL;
 static guint focus_timer_id = 0;
+
+// Screen detection state
+static guint detect_timer_id = 0;
+static FlEventChannel* detect_event_channel = NULL;
+static std::vector<DetectionResult> previous_detections;
+static gboolean detection_active = FALSE;
 
 // Block window close (Alt+F4 sends delete-event via WM)
 static gboolean on_delete_event(GtkWidget* widget, GdkEvent* event,
@@ -121,6 +129,100 @@ static GdkFilterReturn kiosk_key_filter(GdkXEvent* xevent,
   }
 #endif
   return GDK_FILTER_CONTINUE;
+}
+
+// Screen detection timer — runs every 2 seconds
+static gboolean detect_timer_tick(gpointer data) {
+  if (!detection_active || detect_event_channel == NULL) {
+    return G_SOURCE_REMOVE;
+  }
+
+  auto current = run_all_detections_linux();
+
+  // Build list of new detections (not in previous)
+  std::vector<DetectionResult> events;
+
+  for (const auto& det : current) {
+    bool found = false;
+    for (const auto& prev : previous_detections) {
+      if (prev.type == det.type && prev.process == det.process) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      events.push_back(det);
+    }
+  }
+
+  // Build list of cleared detections (in previous but not current)
+  for (const auto& prev : previous_detections) {
+    bool found = false;
+    for (const auto& det : current) {
+      if (det.type == prev.type && det.process == prev.process) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      DetectionResult cleared;
+      cleared.type = "cleared";
+      cleared.app = prev.app;
+      cleared.process = prev.process;
+      events.push_back(cleared);
+    }
+  }
+
+  previous_detections = current;
+
+  // Send events via EventChannel
+  if (!events.empty()) {
+    g_autoptr(FlValue) list = fl_value_new_list();
+    for (const auto& ev : events) {
+      fl_value_append_take(list, detection_result_to_fl_value(ev));
+    }
+    fl_event_channel_send(detect_event_channel, list, nullptr, nullptr);
+  }
+
+  return G_SOURCE_CONTINUE;
+}
+
+// Screen detection control channel handler
+static void detect_method_call_handler(FlMethodChannel* channel,
+                                        FlMethodCall* method_call,
+                                        gpointer user_data) {
+  const gchar* method = fl_method_call_get_name(method_call);
+
+  if (strcmp(method, "startDetection") == 0) {
+    if (!detection_active) {
+      detection_active = TRUE;
+      previous_detections.clear();
+      if (detect_timer_id == 0) {
+        detect_timer_id = g_timeout_add(2000, detect_timer_tick, NULL);
+      }
+    }
+    g_autoptr(FlMethodResponse) response =
+        FL_METHOD_RESPONSE(fl_method_success_response_new(
+            fl_value_new_bool(TRUE)));
+    fl_method_call_respond(method_call, response, NULL);
+  } else if (strcmp(method, "stopDetection") == 0) {
+    if (detection_active) {
+      detection_active = FALSE;
+      if (detect_timer_id != 0) {
+        g_source_remove(detect_timer_id);
+        detect_timer_id = 0;
+      }
+      previous_detections.clear();
+    }
+    g_autoptr(FlMethodResponse) response =
+        FL_METHOD_RESPONSE(fl_method_success_response_new(
+            fl_value_new_bool(TRUE)));
+    fl_method_call_respond(method_call, response, NULL);
+  } else {
+    g_autoptr(FlMethodResponse) response =
+        FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+    fl_method_call_respond(method_call, response, NULL);
+  }
 }
 
 // Platform channel method call handler
@@ -253,6 +355,23 @@ static void my_application_activate(GApplication* application) {
   fl_method_channel_set_method_call_handler(
       kiosk_channel, method_call_handler, NULL, NULL);
 
+  // Register screen detection channels
+  g_autoptr(FlStandardMethodCodec) detect_codec = fl_standard_method_codec_new();
+
+  // EventChannel for streaming detection events to Dart
+  detect_event_channel = fl_event_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(FL_VIEW(view))),
+      "com.sismed.screendetect/events",
+      FL_METHOD_CODEC(detect_codec));
+
+  // MethodChannel for start/stop control
+  FlMethodChannel* detect_control_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(FL_VIEW(view))),
+      "com.sismed.screendetect/control",
+      FL_METHOD_CODEC(detect_codec));
+  fl_method_channel_set_method_call_handler(
+      detect_control_channel, detect_method_call_handler, NULL, NULL);
+
   g_signal_connect_swapped(view, "first-frame", G_CALLBACK(first_frame_cb),
                            self);
   gtk_widget_realize(GTK_WIDGET(view));
@@ -293,6 +412,17 @@ static void my_application_shutdown(GApplication* application) {
     g_source_remove(focus_timer_id);
     focus_timer_id = 0;
   }
+  // Clean up detection timer and channel
+  if (detect_timer_id != 0) {
+    g_source_remove(detect_timer_id);
+    detect_timer_id = 0;
+  }
+  detection_active = FALSE;
+  if (detect_event_channel != NULL) {
+    g_object_unref(detect_event_channel);
+    detect_event_channel = NULL;
+  }
+  previous_detections.clear();
   G_APPLICATION_CLASS(my_application_parent_class)->shutdown(application);
 }
 
